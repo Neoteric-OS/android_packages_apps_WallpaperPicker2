@@ -7,3 +7,5 @@ local.properties
 *.iml
 android.properties
 settings.gradle
+config.bat
+node_modules
