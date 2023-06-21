@@ -141,7 +141,7 @@ public class LiveWallpaperInfo extends WallpaperInfo {
 
     protected android.app.WallpaperInfo mInfo;
     protected LiveWallpaperThumbAsset mThumbAsset;
-    private boolean mVisibleTitle;
+    protected boolean mVisibleTitle;
     @Nullable private final String mCollectionId;
 
     /**
@@ -445,5 +445,15 @@ public class LiveWallpaperInfo extends WallpaperInfo {
     @Override
     public String getWallpaperId() {
         return mInfo.getServiceName();
+    }
+
+    /**
+     * Returns true if this wallpaper is currently applied.
+     */
+    public boolean isApplied(android.app.WallpaperInfo currentWallpaper) {
+        return getWallpaperComponent() != null
+                && currentWallpaper != null
+                && TextUtils.equals(getWallpaperComponent().getServiceName(),
+                currentWallpaper.getServiceName());
     }
 }
