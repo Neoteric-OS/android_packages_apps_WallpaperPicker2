@@ -83,10 +83,37 @@ class CustomizationPickerActivity :
 
     private var configuration: Configuration? = null
     private val categoriesViewModel: CategoriesViewModel by viewModels()
+    private var appliedFontFamilies: List<String>? = null
+
+    private fun currentFontFamilies(): List<String> =
+        listOf("config_headlineFontFamily", "config_bodyFontFamily").map {
+            resources.getString(resources.getIdentifier(it, "string", "android"))
+        }
+
+    private fun recreateCustomizationPickerFragment() {
+        val fragment = supportFragmentManager.findFragmentByTag(CUSTOMIZATION_PICKER_FRAGMENT_TAG)
+        if (fragment is CustomizationPickerFragment && fragment.isAdded) {
+            // Manually trigger CustomizationPickerFragment2 recreation to refresh the UI.
+            // Since this Activity handles configuration changes manually, the Fragment's
+            // view hierarchy isn't automatically destroyed. We must force a remove/add
+            // cycle to trigger onCreateView, ensuring the wallpaper preview and other
+            // UI elements recalculate their dimensions for the new screen size.
+            val savedState = supportFragmentManager.saveFragmentInstanceState(fragment)
+            supportFragmentManager.beginTransaction().remove(fragment).commitNow()
+            val newFragment =
+                CustomizationPickerFragment().apply { setInitialSavedState(savedState) }
+            supportFragmentManager
+                .beginTransaction()
+                .add(R.id.fragment_container, newFragment, CUSTOMIZATION_PICKER_FRAGMENT_TAG)
+                .commitNow()
+        }
+    }
+
     private var isInitialCreation = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        appliedFontFamilies = currentFontFamilies()
         enforcePortraitForHandheldAndFoldedDisplay()
 
         DailyLoggingAlarmScheduler.setAlarm(applicationContext)
@@ -211,28 +238,14 @@ class CustomizationPickerActivity :
                 colorUpdateViewModel.updateDarkModeAndColors()
             } else if (isAssetsPathsChange) {
                 colorUpdateViewModel.updateColors()
-            } else if (isScreenSizeChange) {
-                val fragment =
-                    supportFragmentManager.findFragmentByTag(CUSTOMIZATION_PICKER_FRAGMENT_TAG)
-                if (fragment is CustomizationPickerFragment && fragment.isAdded) {
-                    // Manually trigger CustomizationPickerFragment2 recreation to refresh the UI.
-                    // Since this Activity handles configuration changes manually, the Fragment's
-                    // view hierarchy isn't automatically destroyed. We must force a remove/add
-                    // cycle to trigger onCreateView, ensuring the wallpaper preview and other
-                    // UI elements recalculate their dimensions for the new screen size.
-                    val savedState = supportFragmentManager.saveFragmentInstanceState(fragment)
-                    supportFragmentManager.beginTransaction().remove(fragment).commitNow()
-                    val newFragment =
-                        CustomizationPickerFragment().apply { setInitialSavedState(savedState) }
-                    supportFragmentManager
-                        .beginTransaction()
-                        .add(
-                            R.id.fragment_container,
-                            newFragment,
-                            CUSTOMIZATION_PICKER_FRAGMENT_TAG,
-                        )
-                        .commitNow()
+                val fonts = currentFontFamilies()
+                if (fonts != appliedFontFamilies) {
+                    appliedFontFamilies = fonts
+                    // Views keep the font family they were inflated with, so rebuild them.
+                    recreateCustomizationPickerFragment()
                 }
+            } else if (isScreenSizeChange) {
+                recreateCustomizationPickerFragment()
             }
         }
         configuration?.setTo(newConfig)
