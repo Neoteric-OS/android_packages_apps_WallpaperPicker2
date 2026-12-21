@@ -22,6 +22,7 @@ import android.app.WallpaperManager.FLAG_SYSTEM
 import android.app.wallpaper.WallpaperDescription
 import android.content.ComponentName
 import android.content.Context
+import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -32,6 +33,9 @@ import android.net.Uri
 import android.util.AtomicFile
 import android.util.Log
 import android.util.Xml
+import com.android.wallpaper.model.LiveWallpaperInfo
+import com.android.wallpaper.model.SystemStaticWallpaperInfo
+import com.android.wallpaper.model.WallpaperCategory
 import com.android.wallpaper.module.DefaultPartnerProvider
 import com.android.wallpaper.module.PartnerProvider
 import com.android.wallpaper.recents.RecentWallpapersContract.MAX_RECENTS
@@ -69,6 +73,25 @@ class RecentWallpapersStore private constructor(context: Context) {
         val lastUpdated: Long,
     )
 
+    private sealed class PartnerSource {
+        abstract val component: ComponentName?
+        abstract val title: String?
+
+        data class Resource(val resId: Int, override val title: String?) : PartnerSource() {
+            override val component: ComponentName? = null
+        }
+
+        data class DiskFile(val file: File) : PartnerSource() {
+            override val component: ComponentName? = null
+            override val title: String? = null
+        }
+
+        data class Live(val info: android.app.WallpaperInfo, override val title: String?) :
+            PartnerSource() {
+            override val component: ComponentName = info.component
+        }
+    }
+
     private val context = context.applicationContext
     private val wallpaperManager = WallpaperManager.getInstance(this.context)
     private val dir = File(this.context.filesDir, "recent_wallpapers").apply { mkdirs() }
@@ -76,8 +99,10 @@ class RecentWallpapersStore private constructor(context: Context) {
 
     private val homeEntries = mutableListOf<Entry>()
     private val lockEntries = mutableListOf<Entry>()
-    /** The partner's wallpapers by id, see [partnerWallpapers]. */
-    private var partnerIds: Map<String, Int>? = null
+    /** Shipped partner wallpapers discovered from the partner APK, hashed lazily as needed. */
+    private var partnerCandidates: List<PartnerSource>? = null
+    private var nextPartnerCandidateIndex = 0
+    private val partnerEntries = linkedMapOf<String, PartnerSource>()
     private val partnerDir = File(dir, "partner").apply { mkdirs() }
     private val partnerProvider by lazy { DefaultPartnerProvider(this.context) }
     /** What the system reported as current at the last sync, see [currentToken]. */
@@ -97,24 +122,35 @@ class RecentWallpapersStore private constructor(context: Context) {
      * [list] of [screen], topped up to [MAX_RECENTS] with the partner's wallpapers it lacks, so
      * that there's a choice before any wallpaper was ever set, like on Pixels.
      */
+    @Synchronized
     fun listWithPartnerWallpapers(screen: String): List<Entry> {
         val recents = list(screen)
         if (recents.size >= MAX_RECENTS) return recents
-        val ids = recents.map { it.id }.toSet()
-        val extras =
-            partnerWallpapers()
-                .keys
-                .filter { it !in ids }
-                .take(MAX_RECENTS - recents.size)
-                .map {
+        val seen = recents.map { it.id }.toMutableSet()
+        val extras = mutableListOf<Entry>()
+        val needed = MAX_RECENTS - recents.size
+
+        fun maybeAdd(id: String, source: PartnerSource) {
+            if (seen.add(id)) {
+                extras +=
                     Entry(
-                        id = it,
-                        component = null,
+                        id = id,
+                        component = source.component,
                         placeholderColor = Color.TRANSPARENT,
-                        title = null,
+                        title = source.title,
                         lastUpdated = 0L,
                     )
-                }
+            }
+        }
+
+        for ((id, source) in partnerEntries) {
+            if (extras.size >= needed) break
+            maybeAdd(id, source)
+        }
+        while (extras.size < needed) {
+            val resolved = resolveNextPartnerCandidate() ?: break
+            maybeAdd(resolved.first, resolved.second)
+        }
         return recents + extras
     }
 
@@ -123,11 +159,10 @@ class RecentWallpapersStore private constructor(context: Context) {
     fun thumbnailFile(id: String): File? {
         val key = sanitize(id)
         File(dir, thumbName(key)).takeIf { it.isFile }?.let { return it }
-        val resId = partnerWallpapers()[id] ?: return null
         val file = File(partnerDir, thumbName(key))
-        if (!file.isFile) {
-            partnerThumbnail(resId)?.let { writeThumbnail(file, it) }
-        }
+        if (file.isFile) return file
+        val source = findPartnerSource(id) ?: return null
+        partnerThumbnail(source)?.let { writeThumbnail(file, it) }
         return file.takeIf { it.isFile }
     }
 
@@ -166,11 +201,23 @@ class RecentWallpapersStore private constructor(context: Context) {
      */
     @Synchronized
     fun apply(id: String, screen: String?): Boolean {
-        val partnerResId = partnerWallpapers()[id]
+        val existing = find(id)
+        val key = sanitize(id)
+        val partnerSource =
+            if (
+                existing == null ||
+                    (existing.id != ID_BUILT_IN &&
+                        existing.component == null &&
+                        !File(dir, fullName(key)).isFile)
+            ) {
+                findPartnerSource(id)
+            } else {
+                null
+            }
         val entry =
-            find(id)
-                ?: partnerResId?.let {
-                    Entry(id, null, Color.TRANSPARENT, null, System.currentTimeMillis())
+            existing
+                ?: partnerSource?.let {
+                    Entry(id, it.component, Color.TRANSPARENT, it.title, System.currentTimeMillis())
                 }
         if (entry == null) {
             Log.e(TAG, "Unknown recent wallpaper $id")
@@ -185,7 +232,6 @@ class RecentWallpapersStore private constructor(context: Context) {
                     if (wallpaperManager.getWallpaperId(FLAG_LOCK) >= 0) FLAG_SYSTEM
                     else FLAG_SYSTEM or FLAG_LOCK
             }
-        val key = sanitize(entry.id)
         val description = readDescription(key)
         try {
             if (entry.id == ID_BUILT_IN) {
@@ -197,8 +243,10 @@ class RecentWallpapersStore private constructor(context: Context) {
                 val stream: InputStream =
                     if (image.isFile) {
                         FileInputStream(image)
-                    } else if (partnerResId != null && partnerRes != null) {
-                        partnerRes.openRawResource(partnerResId)
+                    } else if (partnerSource is PartnerSource.Resource && partnerRes != null) {
+                        partnerRes.openRawResource(partnerSource.resId)
+                    } else if (partnerSource is PartnerSource.DiskFile && partnerSource.file.isFile) {
+                        FileInputStream(partnerSource.file)
                     } else {
                         Log.e(TAG, "Missing image of recent wallpaper $id")
                         return false
@@ -356,54 +404,282 @@ class RecentWallpapersStore private constructor(context: Context) {
         )
     }
 
-    /**
-     * The partner's wallpapers, by the id their images get once set: the same hash [snapshotStatic]
-     * gives, so a partner wallpaper that is in use isn't offered twice.
-     */
     @Synchronized
-    private fun partnerWallpapers(): Map<String, Int> {
-        partnerIds?.let { return it }
-        val ids = linkedMapOf<String, Int>()
+    private fun findPartnerSource(id: String): PartnerSource? {
+        partnerEntries[id]?.let { return it }
+        while (true) {
+            val resolved = resolveNextPartnerCandidate() ?: return null
+            if (resolved.first == id) return resolved.second
+        }
+    }
+
+    /**
+     * Resolves the next partner wallpaper to the id its image gets once set (the same hash
+     * [snapshotStatic] gives, or the live wallpaper key), so a partner wallpaper that is in use
+     * isn't offered twice.
+     */
+    private fun resolveNextPartnerCandidate(): Pair<String, PartnerSource>? {
+        val candidates =
+            partnerCandidates ?: discoverPartnerCandidates().also { partnerCandidates = it }
+        while (nextPartnerCandidateIndex < candidates.size) {
+            val source = candidates[nextPartnerCandidateIndex++]
+            val id = partnerIdFor(source) ?: continue
+            if (id !in partnerEntries) {
+                partnerEntries[id] = source
+                return id to source
+            }
+        }
+        return null
+    }
+
+    private fun discoverPartnerCandidates(): List<PartnerSource> {
+        val result = mutableListOf<PartnerSource>()
+        val seenResIds = hashSetOf<Int>()
         val res = partnerProvider.resources
         val packageName = partnerProvider.packageName
-        val arrayId =
-            res?.getIdentifier(PartnerProvider.LEGACY_WALLPAPER_RES_ID, "array", packageName) ?: 0
-        if (arrayId != 0) {
-            for (name in res!!.getStringArray(arrayId)) {
-                val resId = res.getIdentifier(name, "drawable", packageName)
-                if (resId == 0) continue
-                try {
-                    val digest = MessageDigest.getInstance("SHA-256")
-                    DigestInputStream(res.openRawResource(resId), digest).use {
-                        it.copyTo(OutputStream.nullOutputStream())
+
+        if (res != null && packageName != null) {
+            val xmlId = res.getIdentifier(PartnerProvider.WALLPAPER_RES_ID, "xml", packageName)
+            if (xmlId != 0) {
+                result += parsePartnerXml(res, xmlId, seenResIds)
+            }
+
+            val arrayId =
+                res.getIdentifier(PartnerProvider.LEGACY_WALLPAPER_RES_ID, "array", packageName)
+            if (arrayId != 0) {
+                for (name in res.getStringArray(arrayId)) {
+                    val resId = res.getIdentifier(name, "drawable", packageName)
+                    if (resId != 0 && seenResIds.add(resId)) {
+                        result += PartnerSource.Resource(resId, title = null)
                     }
-                    ids[imageKey(digest)] = resId
-                } catch (e: Exception) {
-                    Log.w(TAG, "Unable to read partner wallpaper $name", e)
                 }
             }
         }
-        partnerIds = ids
-        return ids
+
+        val legacyDir = partnerProvider.legacyWallpaperDirectory
+        if (legacyDir != null && legacyDir.isDirectory) {
+            legacyDir
+                .listFiles()
+                ?.filter { it.isFile }
+                ?.sortedBy { it.name }
+                ?.forEach { file ->
+                    val baseName = file.name.substringBeforeLast('.')
+                    if (!baseName.endsWith("_small")) {
+                        result += PartnerSource.DiskFile(file)
+                    }
+                }
+        }
+
+        return result
     }
 
-    private fun partnerThumbnail(resId: Int): Bitmap? {
-        val res = partnerProvider.resources ?: return null
-        return try {
+    private fun parsePartnerXml(
+        res: Resources,
+        xmlId: Int,
+        seenResIds: MutableSet<Int>,
+    ): List<PartnerSource> {
+        data class XmlWallpaper(val xmlId: String?, val source: PartnerSource)
+        data class XmlCategory(
+            val priority: Int,
+            val featuredId: String?,
+            val wallpapers: MutableList<XmlWallpaper> = mutableListOf(),
+        )
+
+        val categories = mutableListOf<XmlCategory>()
+        val parser =
+            try {
+                res.getXml(xmlId)
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to open partner wallpapers XML", e)
+                return emptyList()
+            }
+        try {
+            val rootDepth = parser.depth
+            var priorityTracker = 0
+            var type = parser.next()
+            while (
+                (type != XmlPullParser.END_TAG || parser.depth > rootDepth) &&
+                    type != XmlPullParser.END_DOCUMENT
+            ) {
+                if (type == XmlPullParser.START_TAG && parser.name == WallpaperCategory.TAG_NAME) {
+                    val categoryAttrs = Xml.asAttributeSet(parser)
+                    val categoryId = categoryAttrs.getAttributeValue(null, "id") ?: ""
+                    val featuredId = categoryAttrs.getAttributeValue(null, "featured")
+                    val explicitPriority = categoryAttrs.getAttributeIntValue(null, "priority", -1)
+                    val priority =
+                        if (explicitPriority >= 0) explicitPriority
+                        else PRIORITY_SYSTEM + priorityTracker++
+                    val category = XmlCategory(priority, featuredId)
+
+                    val categoryDepth = parser.depth
+                    type = parser.next()
+                    while (
+                        (type != XmlPullParser.END_TAG || parser.depth > categoryDepth) &&
+                            type != XmlPullParser.END_DOCUMENT
+                    ) {
+                        if (type == XmlPullParser.START_TAG) {
+                            val attrs = Xml.asAttributeSet(parser)
+                            when (parser.name) {
+                                SystemStaticWallpaperInfo.TAG_NAME -> {
+                                    val wpId =
+                                        attrs.getAttributeValue(
+                                            null,
+                                            SystemStaticWallpaperInfo.ATTR_ID,
+                                        )
+                                    val srcResId =
+                                        attrs.getAttributeResourceValue(
+                                            null,
+                                            SystemStaticWallpaperInfo.ATTR_SRC,
+                                            0,
+                                        )
+                                    if (srcResId != 0 && seenResIds.add(srcResId)) {
+                                        val titleResId =
+                                            attrs.getAttributeResourceValue(
+                                                null,
+                                                SystemStaticWallpaperInfo.ATTR_TITLE_RES,
+                                                0,
+                                            )
+                                        val title =
+                                            if (titleResId != 0) {
+                                                try {
+                                                    res.getString(titleResId)
+                                                } catch (_: Exception) {
+                                                    null
+                                                }
+                                            } else {
+                                                null
+                                            }
+                                        category.wallpapers +=
+                                            XmlWallpaper(
+                                                wpId,
+                                                PartnerSource.Resource(srcResId, title),
+                                            )
+                                    }
+                                }
+                                LiveWallpaperInfo.TAG_NAME -> {
+                                    val live =
+                                        LiveWallpaperInfo.fromAttributeSet(
+                                            context,
+                                            categoryId,
+                                            attrs,
+                                        )
+                                    val info = live?.info
+                                    if (info != null) {
+                                        val wpId =
+                                            attrs.getAttributeValue(null, LiveWallpaperInfo.ATTR_ID)
+                                        val title =
+                                            info.loadLabel(context.packageManager)?.toString()
+                                        category.wallpapers +=
+                                            XmlWallpaper(wpId, PartnerSource.Live(info, title))
+                                    }
+                                }
+                            }
+                        }
+                        type = parser.next()
+                    }
+                    if (category.wallpapers.isNotEmpty()) {
+                        categories += category
+                    }
+                }
+                type = parser.next()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to parse partner wallpapers XML", e)
+            return emptyList()
+        } finally {
+            parser.close()
+        }
+
+        categories.sortBy { it.priority }
+
+        // Featured (or first) wallpaper from each category first for variety across categories,
+        // then the remaining wallpapers in XML order.
+        val ordered = mutableListOf<PartnerSource>()
+        val featuredIndices = IntArray(categories.size)
+        categories.forEachIndexed { index, category ->
+            val featuredIdx =
+                category.featuredId
+                    ?.let { id -> category.wallpapers.indexOfFirst { it.xmlId == id } }
+                    ?.takeIf { it >= 0 } ?: 0
+            featuredIndices[index] = featuredIdx
+            ordered += category.wallpapers[featuredIdx].source
+        }
+        categories.forEachIndexed { index, category ->
+            val featuredIdx = featuredIndices[index]
+            category.wallpapers.forEachIndexed { wpIndex, wp ->
+                if (wpIndex != featuredIdx) {
+                    ordered += wp.source
+                }
+            }
+        }
+        return ordered
+    }
+
+    private fun partnerIdFor(source: PartnerSource): String? =
+        when (source) {
+            is PartnerSource.Resource -> {
+                val res = partnerProvider.resources ?: return null
+                try {
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    DigestInputStream(res.openRawResource(source.resId), digest).use {
+                        it.copyTo(OutputStream.nullOutputStream())
+                    }
+                    imageKey(digest)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Unable to read partner wallpaper ${source.resId}", e)
+                    null
+                }
+            }
+            is PartnerSource.DiskFile -> {
+                try {
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    DigestInputStream(FileInputStream(source.file), digest).use {
+                        it.copyTo(OutputStream.nullOutputStream())
+                    }
+                    imageKey(digest)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Unable to read partner wallpaper ${source.file.name}", e)
+                    null
+                }
+            }
+            is PartnerSource.Live -> sanitize("live_" + source.component.flattenToShortString())
+        }
+
+    private fun partnerThumbnail(source: PartnerSource): Bitmap? =
+        when (source) {
+            is PartnerSource.Resource -> {
+                val res = partnerProvider.resources ?: return null
+                decodeSampledBitmap(
+                    open = { res.openRawResource(source.resId) },
+                    label = "partner wallpaper ${source.resId}",
+                )
+            }
+            is PartnerSource.DiskFile ->
+                decodeSampledBitmap(
+                    open = { FileInputStream(source.file) },
+                    label = "partner wallpaper ${source.file.name}",
+                )
+            is PartnerSource.Live -> {
+                val pm = context.packageManager
+                source.info.loadThumbnail(pm)?.toBitmap() ?: source.info.loadIcon(pm)?.toBitmap()
+            }
+        }
+
+    private fun decodeSampledBitmap(open: () -> InputStream, label: String): Bitmap? =
+        try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            res.openRawResource(resId).use { BitmapFactory.decodeStream(it, null, bounds) }
+            open().use { BitmapFactory.decodeStream(it, null, bounds) }
             var sampleSize = 1
             while (maxOf(bounds.outWidth, bounds.outHeight) / (sampleSize * 2) >=
                 THUMBNAIL_MAX_SIZE) {
                 sampleSize *= 2
             }
             val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            res.openRawResource(resId).use { BitmapFactory.decodeStream(it, null, options) }
+            open().use { BitmapFactory.decodeStream(it, null, options) }
         } catch (e: Exception) {
-            Log.w(TAG, "Unable to decode partner wallpaper $resId", e)
+            Log.w(TAG, "Unable to decode $label", e)
             null
         }
-    }
 
     private fun pushFront(entries: MutableList<Entry>, entry: Entry) {
         entries.removeAll { it.id == entry.id }
@@ -579,6 +855,7 @@ class RecentWallpapersStore private constructor(context: Context) {
     companion object {
         private const val TAG = "RecentWallpapersStore"
         private const val TAG_DESCRIPTION = "recent_wallpaper"
+        private const val PRIORITY_SYSTEM = 100
         /** The built-in wallpaper, recorded when a screen shows it. */
         private const val ID_BUILT_IN = "builtin"
         private const val THUMBNAIL_MAX_SIZE = 640
